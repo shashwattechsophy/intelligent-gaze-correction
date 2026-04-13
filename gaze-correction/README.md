@@ -1,64 +1,44 @@
 # Intelligent Gaze Correction
 
-Real-time gaze correction for live interviews on Windows.  
-NVIDIA Broadcast provides the corrected eye positions; this pipeline blends
-them into the output using an intelligent state machine that suppresses
-Broadcast when it would create artifacts.
+Real-time gaze correction for Windows using NVIDIA Broadcast as the primary correction layer and a local decision engine as the safety/fallback layer.
 
-**Design rule: under-correction is fine, over-correction is not.**
+Design rule:
+- under-correction is acceptable
+- over-correction or visible artifacts are not
 
----
-
-## How It Works
+## Pipeline
 
 ```
-Physical Camera (index 0)
-  │
-  ▼
-CaptureThread ──► "Unity Video Capture" (raw virtual cam)
-  │                       │
-  │               NVIDIA Broadcast reads it,
-  │               applies iris repositioning
-  │                       │
-  │◄──────────────────────┘
-  │   bc_cap (index 3) ← Broadcast output
-  │
-  ▼
-Main thread
-  ├─ MediaPipe FaceMesh → EAR, gaze offset, iris position
-  ├─ DecisionEngine → blend alpha (EMA-smoothed)
-  │     NORMAL / BLINK       → alpha 1.0  (full Broadcast)
-  │     ASYMMETRIC           → alpha 0–1  (partial, data-derived)
-  │     ONE_EYE_CLOSED       → alpha 0.0  (raw, hysteresis)
-  │     FAST_MOVE / NO_FACE  → alpha 0.0  (raw)
-  ├─ Full-frame crossfade: Broadcast * alpha + raw * (1 - alpha)
-  └─ FrameSmoother (EMA) → "Unity Video Capture #2" → OBS
+Raw source
+  -> CaptureThread
+  -> optional GazeNudger
+  -> "Unity Video Capture"
+  -> NVIDIA Broadcast
+  -> Broadcast output camera
+  -> DecisionEngine + full-frame blend + FrameSmoother
+  -> "Unity Video Capture #2"
 ```
-
----
 
 ## Prerequisites
 
-### 1. Install UnityCapture (two virtual camera devices)
+### 1. UnityCapture
 
-1. Download from [UnityCapture GitHub releases](https://github.com/schellingb/UnityCapture/releases).
-2. Run `Install.bat` as Administrator.
-3. Confirm in Device Manager → Imaging Devices:
-   - `Unity Video Capture`
-   - `Unity Video Capture #2`
+Install UnityCapture and confirm these devices exist:
+- `Unity Video Capture`
+- `Unity Video Capture #2`
 
-### 2. Configure NVIDIA Broadcast
+### 2. NVIDIA Broadcast
 
-1. Open Broadcast → Camera tab.
-2. Set Camera source to **"Unity Video Capture"** (not your physical webcam).
-3. Enable **Eye Contact**.
-4. Leave Broadcast running.
+In Broadcast:
+1. open the Camera tab
+2. set source to `Unity Video Capture`
+3. enable Eye Contact
+4. leave Broadcast running
 
-### 3. Configure OBS (optional)
+### 3. Final consumer
 
-Add Video Capture Device → **"Unity Video Capture #2"** (final corrected output).
-
----
+OBS / Teams / Meet should read:
+- `Unity Video Capture #2`
 
 ## Setup
 
@@ -68,29 +48,7 @@ cd "E:\My Projects\intelligent-gaze-correction"
 pip install -r gaze-correction\requirements.txt
 ```
 
----
-
-## Find Camera Indices
-
-```bat
-python gaze-correction\discover_cameras.py
-```
-
-Expected output:
-```
-Camera 0: 1280x720  ← physical webcam
-Camera 3: 1280x720  ← Camera (NVIDIA Broadcast)
-```
-
-Update `config.py` if different:
-```python
-camera_index    = 0   # physical webcam
-broadcast_index = 3   # Camera (NVIDIA Broadcast)
-```
-
----
-
-## Run the Pipeline
+## Run
 
 ```bat
 cd "E:\My Projects\intelligent-gaze-correction"
@@ -98,73 +56,88 @@ cd "E:\My Projects\intelligent-gaze-correction"
 python gaze-correction\main.py
 ```
 
-Press **Ctrl+C** to stop cleanly.
+## Main Runtime Modes
 
----
+### Wink-only mode
 
-## Configuration (`gaze-correction/config.py`)
+When `one_eye_closed_only_mode = true`:
+- nudger is disabled
+- comparison is 3-panel
+- focus is protecting against wink / one-eye-collapse artifacts
 
-| Parameter | Default | Effect |
-|-----------|---------|--------|
-| `transition_speed` | `0.12` | Alpha EMA — how fast Broadcast fades in/out |
-| `frame_smooth_factor` | `0.85` | Output frame EMA — softens per-frame jitter |
-| `ear_blink_threshold` | `0.21` | Both eyes below → BLINK (full Broadcast) |
-| `ear_closed_threshold` | `0.16` | One eye below → ONE_EYE_CLOSED entry |
-| `ear_closed_exit` | `0.20` | ONE_EYE_CLOSED exit threshold (hysteresis) |
-| `ear_asym_threshold` | `0.10` | Asymmetry guard start (data-derived failure zone) |
-| `ear_asym_max` | `0.18` | Asymmetry guard full suppression point |
-| `ear_asym_gaze_min` | `0.08` | Guard activates only above this gaze magnitude |
-| `movement_threshold` | `15.0` | Nose displacement (px) for FAST_MOVE |
-| `fast_move_patience` | `2` | Consecutive frames above threshold before FAST_MOVE fires |
-| `show_comparison` | `True` | Open RAW \| BROADCAST \| OUTPUT side-by-side window |
-| `record_comparison` | `True` | Save comparison to `comparison.mp4` |
-| `profile_gaze` | `False` | Write per-frame gaze metrics to `gaze_profile.csv` |
-| `test_video_path` | `""` | Loop a video file as raw feed instead of physical camera |
+### Full pipeline mode
 
----
+When `one_eye_closed_only_mode = false`:
+- nudger is allowed
+- comparison can become 4-panel
+- use this mode when evaluating pre-Broadcast warping
+
+## Restart Workflow
+
+For consistent restarts:
+1. change settings in the GUI
+2. click `Save Config`
+3. restart `python gaze-correction\main.py`
+
+Do not rely on source apply/restart alone if you want the next launch to preserve the mode you just tested.
 
 ## Comparison Viewer
 
-When `show_comparison=True`, an OpenCV window shows RAW | BROADCAST | OUTPUT side-by-side with live metrics overlay.
+Possible layouts:
+- `RAW | BROADCAST | OUTPUT`
+- `RAW | NUDGED | BROADCAST | OUTPUT`
 
-- **R** — toggle recording
-- **Q** / close window — close viewer (pipeline keeps running)
+The 4-panel layout is the correct one for nudger testing.
 
-Recording writes `comparison.recording.avi` then transcodes to `comparison.mp4` via ffmpeg on clean shutdown.
+Current overlays:
+- output: `state`, `alpha`, `EAR`, asymmetry
+- nudged: nudger engaged/applied flags and per-eye deltas
+- recording cursor: `cmp frame`, `cmp time`
 
----
+Controls:
+- `R`: toggle recording
+- `Q`: close viewer
 
-## Gaze Profiler
+## Profiling
 
-Enable `profile_gaze=True` in config or via the GUI checkbox. Run a session covering:
-- Forward gaze (baseline)
-- Moderate and extreme left/right/up/down gaze
-- Head turns
-- Blinks and squints
+Enable profiling to write `gaze_profile.csv`.
 
-Output: `gaze_profile.csv` (47 columns including iris correction ratio, EAR asymmetry, head yaw delta, gaze jitter).
+The CSV includes:
+- decision state and output alpha
+- comparison frame/time references
+- raw and Broadcast gaze metrics
+- head-pose proxy deltas
+- eye geometry / jitter metrics
+- nudger telemetry:
+  - `nudge_engaged`
+  - `nudge_applied_left`
+  - `nudge_applied_right`
+  - per-eye `delta_x`, `delta_y`, `delta_px`
 
----
+Use these columns to verify whether the nudger is:
+- inactive
+- thresholded out
+- active but too weak
+- or actually applying visible shifts
 
-## Troubleshooting
+## Important Config
 
-### comparison.mp4 has "moov atom not found"
-The pipeline was killed before clean shutdown. The AVI fallback (`comparison.recording.avi`) is intact. Convert manually:
-```bat
-ffmpeg -y -i comparison.recording.avi -c:v libx264 -pix_fmt yuv420p -movflags +faststart comparison.mp4
-```
+Key fields live in:
+- [config.py](/E:/My%20Projects/intelligent-gaze-correction/gaze-correction/config.py)
+- [gaze_config.json](/E:/My%20Projects/intelligent-gaze-correction/gaze_config.json)
 
-### Broadcast not detected
-- Confirm Broadcast is open and Camera tab is active.
-- Run `discover_cameras.py` and verify the index matches `broadcast_index` in config.
+Especially important:
+- `one_eye_closed_only_mode`
+- `nudge_enabled`
+- `one_eye_open_min`
+- `one_eye_closed_min_asym`
+- `nudge_scale_x`
+- `nudge_scale_y`
+- `nudge_min_gaze`
+- `nudge_min_ear`
 
-### High CPU usage
-- Lower `mediapipe_downscale` to `360` in config.
+## Known Limits
 
----
-
-## Known Limitations
-
-- **Vertical gaze**: Broadcast does not correct vertical gaze (~3%). Looking sharply down remains uncorrected.
-- **Extreme gaze angles**: Broadcast reaches its limit; the ASYMMETRIC guard suppresses it, but raw feed also shows off-camera gaze.
-- **Glasses**: MediaPipe EAR accuracy degrades with thick frames — adjust thresholds.
+- Broadcast remains weak for vertical gaze correction.
+- Extreme eyelid deformation / off-axis gaze still causes structural failure cases.
+- Nudger may be active but intentionally subtle; telemetry is the source of truth.

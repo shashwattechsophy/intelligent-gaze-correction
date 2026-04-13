@@ -1,224 +1,213 @@
 # ARCHITECTURE.md
 # Real-Time Gaze Correction System
-## NVIDIA Broadcast Interception + Intelligent Blending Pipeline
 
-*Version 3.0 — April 2026*
+*Updated April 2026*
 
----
+## 1. Goal
 
-## 1. Executive Summary
+Real-time gaze correction for Windows interview/video-call use.
 
-Real-time gaze correction for live video interviews on Windows. The system intercepts NVIDIA Broadcast's gaze-corrected output and blends it with the original camera feed using a data-derived decision engine. The output must look natural — under-correction is acceptable; over-correction or artifacts are not.
+Design rule:
+- under-correction is acceptable
+- over-correction or visible artifacts are not
 
-### 1.1 Core insight from profiling
+The system treats NVIDIA Broadcast as the main correction engine and uses our own state machine to decide when to trust it, when to suppress it, and when to fall back toward raw.
 
-NVIDIA Broadcast corrects gaze by **repositioning the iris within the eye socket** — it does NOT change head pose or warp the face. It only corrects horizontal gaze (~47–59%) and barely touches vertical (~3%). Its correction fails (~9% effective) when eyelid geometry breaks down due to head-turn + opposite gaze direction.
-
-Our pipeline's job is to:
-1. **Pass Broadcast through** when the face is stable and correction is effective.
-2. **Fade back to raw** when Broadcast would produce artifacts (blink guard, asymmetry guard, movement guard).
-3. **Smooth all transitions** with EMA so there are no visible snaps.
-
----
-
-## 2. System Architecture
-
-### 2.1 Physical Setup
+## 2. Pipeline
 
 ```
-Windows PC
-  Physical webcam (index 0)
-      │
-      ▼
-  CaptureThread ──► "Unity Video Capture" (pyvirtualcam)
-      │                       │
-      │               NVIDIA Broadcast reads it,
-      │               applies Eye Contact correction
-      │                       │
-      │◄──────────────────────┘
-      │   bc_cap (index 3) ← Broadcast virtual output
-      │
-      ▼
-  Main thread pipeline
-      │
-      ▼
-  "Unity Video Capture #2" (pyvirtualcam)
-      │
-      ▼
-  OBS Studio → interview application (Teams/Meet/Zoom)
+Physical webcam / looping test video
+    |
+    v
+CaptureThread
+    |
+    +--> optional pre-Broadcast nudger
+    |        |
+    |        v
+    +--> "Unity Video Capture"  -->  NVIDIA Broadcast
+                                      |
+                                      v
+                           Broadcast virtual camera output
+                                      |
+                                      v
+Main thread
+    |
+    +--> MediaPipe FaceMesh on raw frame
+    +--> DecisionEngine -> output alpha
+    +--> full-frame blend: Broadcast * alpha + raw * (1 - alpha)
+    +--> FrameSmoother
+    +--> "Unity Video Capture #2"
 ```
 
-### 2.2 Threading Model
+OBS / Teams / Meet should read `Unity Video Capture #2`.
 
-**CaptureThread** (daemon): reads frames from both cameras independently, pushes `(raw_frame, bc_frame)` pairs into a bounded queue (maxsize=2). Drop-oldest policy when queue full.
+## 3. Two Operating Modes
 
-**Main thread**: pulls frame pairs, runs MediaPipe, DecisionEngine, blend, output. All heavy computation here.
+### 3.1 Wink-only mode
 
-Queue maxsize=2 keeps latency low — if processing falls behind, oldest frame pairs are dropped, not buffered.
+When `one_eye_closed_only_mode = true`:
+- the pre-Broadcast nudger is disabled
+- Broadcast stays primary for normal frames
+- the main special behavior is faster fallback to raw during `ONE_EYE_CLOSED`
 
----
+This is the conservative mode used when we only want to protect against wink / one-eye-collapse artifacts.
 
-## 3. Decision Engine
+### 3.2 Full pipeline mode
 
-### 3.1 States and Alpha Targets
+When `one_eye_closed_only_mode = false`:
+- the pre-Broadcast nudger is allowed to run
+- the full decision engine still controls blend alpha
+- comparison can show all stages: `RAW | NUDGED | BROADCAST | OUTPUT`
 
-| State | Trigger | Alpha | Rationale |
-|---|---|---|---|
-| NORMAL | Face detected, both eyes open and symmetric, head still | 1.0 | Full Broadcast — best quality |
-| BLINK | Both EAR < 0.21 | 1.0 | Broadcast handles symmetric blinks cleanly |
-| ASYMMETRIC | ear_asymmetry > 0.10 AND gaze_mag > 0.08 | 1.0 → 0.0 ramp | Broadcast fails in this zone; fade toward raw proportionally |
-| ONE_EYE_CLOSED | One EAR below threshold (hysteresis) | 0.0 | Wink/squint — Broadcast may overcorrect asymmetrically |
-| FAST_MOVE | Nose displacement > 15px for ≥ 2 frames | 0.0 | Broadcast correction lags fast movement |
-| NO_FACE | No detection for ≥ 5 frames | 0.0 | Nothing to correct |
+This is the mode used to evaluate whether pre-Broadcast eye warping helps Broadcast.
 
-All alpha transitions are EMA-smoothed (`transition_speed=0.12`) — no hard cuts.
+## 4. Decision Engine
 
-### 3.2 Guards with hysteresis/patience
+The decision engine outputs an alpha target that is EMA-smoothed before blending.
 
-**ONE_EYE_CLOSED hysteresis:** Enter when one EAR < `ear_closed_threshold` (0.16). Exit only when that EAR rises above `ear_closed_exit` (0.20). Without this, EAR bouncing at the threshold causes rapid NORMAL↔ONE_EYE_CLOSED oscillation.
+States:
+- `NORMAL`: trust Broadcast
+- `BLINK`: symmetric blink, keep Broadcast
+- `ASYMMETRIC`: partial suppression when eyelid geometry becomes unreliable
+- `ONE_EYE_CLOSED`: raw fallback for wink / one-eye collapse
+- `FAST_MOVE`: raw fallback during rapid head motion
+- `NO_FACE`: raw fallback when tracking is lost
 
-**FAST_MOVE patience:** Require ≥ 2 consecutive frames above `movement_threshold` (15px nose displacement) before entering FAST_MOVE. Without patience, MediaPipe nose jitter causes 100% single-frame false positives.
+Important current thresholds:
+- `ear_blink_threshold = 0.21`
+- `ear_closed_threshold = 0.16`
+- `ear_closed_exit = 0.20`
+- `one_eye_open_min = 0.20`
+- `one_eye_closed_min_asym = 0.09`
+- `ear_asym_threshold = 0.10`
+- `ear_asym_max = 0.18`
+- `ear_asym_gaze_min = 0.08`
+- `movement_threshold = 15.0`
+- `fast_move_patience = 2`
+- `no_face_patience = 5`
 
-### 3.3 ASYMMETRIC guard (data-derived)
+Recent tuning tightened the wink-entry path so short borderline asymmetry does not trigger raw fallback as easily.
 
-From profiling: when head turns but gaze stays forward (or opposite), one eyelid droops due to orbital geometry. This causes:
-- Large EAR asymmetry (e.g., L=0.28, R=0.42)
-- Broadcast effectiveness drops from 47–59% to ~9%
+## 5. Nudger
 
-Suppression formula: `suppress = clip((ear_asym − 0.10) / (0.18 − 0.10), 0, 1)`
-Alpha = `1.0 − suppress` (then EMA-smoothed)
+The nudger is a pre-Broadcast eye warp applied to the frame sent into `Unity Video Capture`.
 
-At asym=0.159 (typical): suppress=0.74, alpha≈0.26 — mostly raw, preventing the artifact.
+It works per eye using MediaPipe landmarks and thin-plate-spline warping. It is intentionally conservative.
 
-### 3.4 Eye Aspect Ratio (EAR)
+Current safeguards:
+- skip if nudger disabled
+- skip if no recent face landmarks
+- skip if wink-only mode is enabled
+- skip per eye if `EAR < nudge_min_ear`
+- skip per eye if gaze magnitude is below `nudge_min_gaze`
+- skip per eye if computed delta is below `0.5 px`
+- clamp per-eye delta to `nudge_max_px`
 
-```
-EAR = (|P2−P6| + |P3−P5|) / (2 × |P1−P4|)
-```
+Current config:
+- `nudge_scale_x = 0.18`
+- `nudge_scale_y = 0.42`
+- `nudge_eyelid_follow = 0.60`
+- `nudge_max_px = 14.0`
+- `nudge_min_gaze = 0.03`
+- `nudge_min_ear = 0.13`
+- `nudge_max_age_sec = 0.20`
 
-MediaPipe landmark indices (FaceMesh with `refine_landmarks=True`):
-- Left eye:  [362, 385, 387, 263, 373, 380]
-- Right eye: [33, 160, 158, 133, 153, 144]
-- Iris left:  473
-- Iris right: 468
+Important implementation detail:
+- if neither eye warp actually applies, the nudger now returns the original raw frame instead of a copied-but-identical frame
 
-Typical EAR: open=0.25–0.40, closing=0.21–0.25, closed/blink<0.21
+## 6. Comparison Viewer
 
----
+The comparison viewer is the main inspection tool.
 
-## 4. Blending
+Panel layouts:
+- wink-only / nudger inactive: `RAW | BROADCAST | OUTPUT`
+- full pipeline with nudger active: `RAW | NUDGED | BROADCAST | OUTPUT`
 
-Full-frame crossfade — NOT eye-region masking.
+The panel count can switch live if config changes during a run, but a clean restart is still the easiest way to get a stable recording from frame 0.
 
-```
-output = Broadcast × alpha + raw × (1 − alpha)
-```
+Current overlays:
+- output panel: `state`, `alpha`, `EAR L/R`, `asym`
+- recording cursor: `cmp frame`, `cmp time`
+- nudged panel: whether nudger was engaged, whether left/right eye warps actually applied, and per-eye `dx`, `dy`, `px`
 
-Eye-region masking was tried (Phase 1–2) and discarded because:
-- Temporal misalignment (~30–60ms Broadcast lag) caused the eye hull from the raw frame to land on the wrong position in the Broadcast frame → ghosting
-- Even at alpha=0.3, subtle ghosting was visible
+Comparison recordings are written to AVI first when needed and finalized to MP4 on clean shutdown.
 
-Full-frame crossfade has no alignment issues because both frames are full-resolution and correctly registered.
+## 7. Profiling
 
----
+`gaze_profiler.py` writes per-frame CSV diagnostics.
 
-## 5. Temporal Smoothing
+The profiler records:
+- pipeline / comparison timing references
+- decision state and output alpha
+- raw and Broadcast gaze metrics
+- head-pose proxy deltas
+- EAR / asymmetry / eye geometry
+- jitter metrics
+- nudger telemetry:
+  - `nudge_engaged`
+  - `nudge_applied_left`
+  - `nudge_applied_right`
+  - per-eye `delta_x`, `delta_y`, `delta_px`
 
-Two EMA stages:
+This lets us distinguish:
+- nudger not active
+- nudger active but thresholded out
+- nudger active with tiny deltas
+- nudger actually warping the eye region
 
-1. **Alpha smoothing** (`transition_speed=0.12`): applied inside DecisionEngine on every target update. Prevents snap-in/snap-out of Broadcast.
+## 8. Restart / Save Behavior
 
-2. **Frame smoothing** (`frame_smooth_factor=0.85`): EMA on raw pixel values of the output frame. Catches single-frame pops and noise spikes in the blend.
+There are two different config lifetimes:
+- in-memory GUI state
+- persisted `gaze_config.json`
 
----
+Important current behavior:
+- toggling values in the GUI updates the live in-memory config
+- `Save Config` writes those values to `gaze_config.json`
+- the source apply/restart path does not guarantee a full pipeline restart or persisted config update by itself
 
-## 6. Profiling System
+For repeatable test runs after a restart:
+1. change settings in the GUI
+2. click `Save Config`
+3. restart `python gaze-correction\main.py`
 
-`gaze_profiler.py` records 47 columns per frame when `profile_gaze=True`:
-- Raw and Broadcast gaze offsets (iris vs eye center, normalised by eye width)
-- Iris correction ratio and alignment
-- Head yaw/pitch from both feeds, plus delta
-- EAR values, asymmetry, eye dimensions
-- Gaze jitter and pose jitter
-
-Used to identify failure zones and derive guard thresholds empirically.
-
----
-
-## 7. Comparison Viewer
-
-`comparison_viewer.py` shows a three-panel window: RAW | BROADCAST | OUTPUT.
-
-- Records to `comparison.recording.avi` (MJPG), transcoded to `comparison.mp4` via ffmpeg on clean shutdown
-- Metrics overlay on OUTPUT panel: state, alpha, EAR L/R, asymmetry (colour-coded)
-- R key: toggle recording; Q key: close viewer
-
----
-
-## 8. Configuration (all parameters in `config.py`)
-
-```python
-camera_index          = 0       # physical webcam
-broadcast_index       = 3       # NVIDIA Broadcast output
-camera_width          = 1280
-camera_height         = 720
-camera_fps            = 30
-
-raw_vcam_device       = "Unity Video Capture"
-output_vcam_device    = "Unity Video Capture #2"
-
-transition_speed      = 0.12    # alpha EMA factor
-frame_smooth_factor   = 0.85    # output frame EMA
-
-ear_blink_threshold   = 0.21
-ear_closed_threshold  = 0.16    # ONE_EYE_CLOSED entry
-ear_closed_exit       = 0.20    # ONE_EYE_CLOSED exit (hysteresis)
-
-ear_asym_threshold    = 0.10    # ASYMMETRIC guard start
-ear_asym_max          = 0.18    # ASYMMETRIC full suppression
-ear_asym_gaze_min     = 0.08    # guard off near zero gaze
-
-movement_threshold    = 15.0    # nose px displacement
-fast_move_patience    = 2       # consecutive frames before FAST_MOVE
-no_face_patience      = 5
-
-mediapipe_downscale   = 480     # run FaceMesh at this height
-frame_queue_maxsize   = 2
-
-show_comparison       = True
-record_comparison     = True
-profile_gaze          = False
-test_video_path       = ""      # loop a video file as raw feed
-```
-
----
+This matters especially for `one_eye_closed_only_mode`, because that setting changes whether the nudger path is allowed at startup.
 
 ## 9. Project Structure
 
-```
-gaze-correction/
-├── main.py               # Entry point; pipeline loop
-├── config.py             # GazeConfig dataclass
-├── capture.py            # CaptureThread (both cameras)
-├── detection.py          # FaceDetector (MediaPipe), EAR, iris/gaze
-├── decision_engine.py    # State machine + blend alpha
-├── temporal_smoother.py  # EMA on output frames
-├── output.py             # OutputManager (pyvirtualcam)
-├── gui.py                # dearpygui overlay
-├── gaze_profiler.py      # Per-frame CSV measurement
-├── comparison_viewer.py  # Three-panel RAW | BROADCAST | OUTPUT
-├── discover_cameras.py   # One-time camera index utility
-└── requirements.txt
-```
+Top-level:
+- `gaze_config.json`: persisted runtime config
+- `short_run_review.md`: evidence log for borderline wink-trigger review
 
----
+Core code:
+- `gaze-correction/main.py`: pipeline entry point
+- `gaze-correction/capture.py`: raw / Broadcast capture thread and pre-Broadcast send path
+- `gaze-correction/detection.py`: MediaPipe face / eye measurements
+- `gaze-correction/decision_engine.py`: blend-state machine
+- `gaze-correction/gaze_nudger.py`: pre-Broadcast eye warp
+- `gaze-correction/comparison_viewer.py`: side-by-side visual inspection and recording
+- `gaze-correction/gaze_profiler.py`: CSV diagnostics
+- `gaze-correction/gui.py`: runtime controls
+- `gaze-correction/output.py`: final virtual camera output
+- `gaze-correction/config.py`: tunable parameters
 
-## 10. Known Limitations
+## 10. Current Limitations
 
-| Limitation | Notes |
-|---|---|
-| Vertical gaze | Broadcast ~3% correction. No fix without a separate warping model. |
-| Extreme gaze angles | Broadcast hits its limit; ASYMMETRIC guard suppresses it but raw still shows off-camera gaze. |
-| "Looking down" while squinting | Both eyes narrow → BLINK state → alpha=1.0 → Broadcast synthesizes iris upward inside narrow eyes. Looks slightly unnatural. Addressing this requires distinguishing true blinks from downward squints. |
-| Temporal misalignment | Broadcast lags raw ~30–60ms. Currently accepted. A predictive decision queue would fix if confirmed to matter. |
-| Glasses | MediaPipe EAR accuracy degrades with thick frames. |
+- Vertical gaze correction is still weak because Broadcast itself is weak there.
+- Extreme eyelid deformation at off-axis angles is still a structural failure case.
+- The nudger may be active but visually subtle; telemetry is now the source of truth.
+- GUI apply/save/restart semantics are still more manual than ideal.
+
+## 11. Recommended Debug Workflow
+
+For wink-path tuning:
+1. run with `one_eye_closed_only_mode = true`
+2. record comparison + CSV
+3. inspect short suspicious runs using `comparison_frame` / `comparison_time_sec`
+
+For nudger-path tuning:
+1. set `one_eye_closed_only_mode = false`
+2. `Save Config`
+3. restart the app
+4. verify 4-panel comparison
+5. inspect `nudge_applied_*` and `nudge_delta_*` in the CSV
