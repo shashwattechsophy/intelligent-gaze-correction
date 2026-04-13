@@ -1,0 +1,17 @@
+.venv/
+.idea/
+.claude/
+__pycache__/
+gaze-correction/__pycache__/
+gaze-correction/logs/
+*.pyc
+*.pyo
+
+comparison.mp4
+comparison_fixed.mp4
+gaze_profile.csv
+*.mkv
+*.jpg
+*.avi
+
+*.docx

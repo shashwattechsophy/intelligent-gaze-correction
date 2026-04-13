@@ -1,0 +1,5 @@
+opencv-python==4.13.0.92
+mediapipe==0.10.14
+pyvirtualcam==0.15.0
+numpy==2.4.4
+dearpygui==2.2.*
